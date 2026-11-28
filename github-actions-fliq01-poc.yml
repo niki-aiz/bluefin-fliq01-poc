@@ -1,0 +1,236 @@
+# GitHub Actions workflow — jalankan PoC F-LIQ-01 (Bluefin) TANPA PC.
+#
+# Buat repo PUBLIK baru di GitHub (bisa dari HP lewat github.com),
+# upload file ini ke `.github/workflows/fliq01-poc.yml`, dan Actions
+# langsung jalan otomatis. Gratis untuk repo publik.
+#
+# Yang dilakukan workflow ini (di runner GitHub, BUKAN di environment Muse):
+#   1. Install Sui CLI dari prebuilt release resmi Mysten Labs
+#      (suiup install script 404 di run #1 NAVI, jadi tidak dipakai lagi).
+#   2. Clone fireflyprotocol/bluefin-spot-contracts-public di commit yang
+#      diaudit: cd7e167.
+#   3. Tulis harness fliq01_poc_test.move ke tests/unit/.
+#   4. Jalankan `sui move test` untuk 4 test F-LIQ-01 dan upload log-nya.
+#
+# Harapan: 4/4 PASS. Log lengkap ada di tab Actions > artifact "fliq01-poc-log".
+# Hanya test lokal (`sui move test`) — tidak sentuh mainnet/testnet,
+# tidak ada transaksi, tidak ada wallet.
+#
+# ⚠️ RE-POINTING — BACA SEBELUM RUN:
+# Workflow ini menunjuk ke MIRROR PUBLIK (fireflyprotocol/bluefin-spot-
+# contracts-public @ cd7e167), karena repo yang di-gate HackenProof
+# (hackenproof-public/bluefin-dex-contracts-v3) TIDAK publik. Begitu Bang
+# dapat akses gated repo lewat Discord HackenProof, ganti URL clone dan
+# commit di bawah ke repo gated + commit yang terverifikasi di sana, dan
+# verifikasi ulang bahwa harness ini konsisten dengan kode gated tersebut
+# SEBELUM menjalankan atau mengirim apa pun. Jangan submit temuan yang
+# hanya diverifikasi terhadap mirror.
+#
+# Catatan: JANGAN ubah expected value kalau ada test FAIL — baca log-nya,
+# catat nilai aktualnya, dan kabari Muse.
+
+name: F-LIQ-01 PoC (Bluefin CLMM)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  fliq01-poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install Sui CLI (prebuilt release binary)
+        run: |
+          # suiup install script 404'd in NAVI run #1 — use the official prebuilt
+          # testnet release binary directly (same 1.85.1 used in the NAVI PoC).
+          curl -sSfL -o /tmp/sui.tgz https://github.com/MystenLabs/sui/releases/download/testnet-v1.85.1/sui-testnet-v1.85.1-ubuntu-x86_64.tgz
+          mkdir -p "$HOME/.local/bin" /tmp/sui-extract
+          tar -xzf /tmp/sui.tgz -C /tmp/sui-extract
+          find /tmp/sui-extract -name sui -type f -exec cp {} "$HOME/.local/bin/" \;
+          chmod +x "$HOME/.local/bin/sui"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          sui --version
+
+      - name: Clone Bluefin public mirror at audited commit
+        run: |
+          # PUBLIC MIRROR — see the RE-POINTING note at the top of this file.
+          # Re-point to hackenproof-public/bluefin-dex-contracts-v3 once
+          # Discord access is granted, and re-verify the harness first.
+          git clone https://github.com/fireflyprotocol/bluefin-spot-contracts-public.git bluefin-poc
+          cd bluefin-poc
+          git checkout cd7e167c91f92a06e996640239d9afafb9dd6d0d
+          git rev-parse --short HEAD
+          # Delete Move.lock files so dependencies re-resolve fresh from the
+          # manifests. (NAVI lesson: a repo's Move.lock can pin a Sui
+          # framework revision that no longer exists upstream, and `sui move
+          # test` then fails fetching it before any test runs.) Only
+          # dependency pins change; the audited code is untouched.
+          find . -name Move.lock -delete
+
+      - name: Write PoC harness
+        run: |
+          cat > bluefin-poc/tests/unit/fliq01_poc_test.move << 'EOF'
+          // PoC for Bluefin F-LIQ-01 — unchecked u256->u64 truncation in
+          // get_delta_a / get_delta_b (clmm_math.move:109,137,139) lets add_liquidity
+          // mint ~2^78 liquidity for ~1 base unit and capture ~100% of a pool's
+          // future swap fees and reward emissions.
+          //
+          // STATUS: NOT EXECUTED. Written 2026-11-28 from static analysis of
+          // fireflyprotocol/bluefin-spot-contracts-public commit cd7e167 (public
+          // mirror; the HackenProof-gated repo hackenproof-public/bluefin-dex-contracts-v3
+          // is NOT public — re-verify this harness against the gated repo once
+          // Discord access lands, before running or submitting). Do NOT run in Muse's
+          // environment (cloned repo is execution-risk flagged there). Run on your own
+          // machine in a clean checkout of the repo at the audited commit, or via the
+          // GitHub Actions workflow (see poc/README.md):
+          //
+          //   cp fliq01_poc_test.move <repo>/tests/unit/fliq01_poc_test.move
+          //   cd <repo> && sui move test test_delta_a_truncates_2pow64_plus_1_to_1
+          //   cd <repo> && sui move test test_delta_a_truncates_2pow64_to_0
+          //   cd <repo> && sui move test test_get_amount_by_liquidity_charges_1_and_0
+          //   cd <repo> && sui move test test_honest_liquidity_charges_full_cost
+          //
+          // Expected (if the bug is real): all 4 PASS — the asserts encode the buggy
+          // behaviour (true cost 2^64+1 charged as 1; true cost 2^64 charged as 0;
+          // get_amount_by_liquidity charges (1, 0) for L ~ 2^78; an honest L charges
+          // its full true cost). After a fix (assert the u256 quotient fits in u64
+          // before casting, or bound the liquidity parameter), tests 1-3 should FAIL,
+          // i.e. the tests must be updated to the fixed expectations.
+          //
+          // Numbers below were verified with a standalone from-scratch Python model
+          // (model/liquidity_swap_truncation_model.py, executed — see AUDIT.md §F-LIQ-01)
+          // and re-checked for the exact L values used here. They have NOT been run
+          // against the real Move code yet.
+
+          #[test_only]
+          module bluefin_spot::fliq01_poc_test {
+              use bluefin_spot::clmm_math;
+              use bluefin_spot::tick_math;
+              use bluefin_spot::i32H;
+              use integer_library::i32::{Self};
+              use integer_library::full_math_u128;
+              use integer_library::math_u256;
+              use integer_mate::i32::I32;
+
+              // The attack liquidity: its true token-A cost in range [0,1] at price
+              // exactly 2^64 is 2^64+1, but `(quotient as u64)` truncates it to 1.
+              const ATTACK_L: u128 = 368962551359729182605271;
+              // Neighbouring L: true cost exactly 2^64, truncated to 0.
+              const ATTACK_L_MINUS_1: u128 = 368962551359729182605270;
+              // Honest (control) liquidity: true cost 49,996,251 < 2^64, no truncation.
+              const HONEST_L: u128 = 1000000000000;
+
+              fun tick(n: u32): I32 {
+                  i32H::lib_to_mate(i32::from(n))
+              }
+
+              // Recompute the TRUE (untruncated) u256 quotient of get_delta_a, using
+              // the same library calls as the production function but WITHOUT the
+              // final `as u64` cast. Lets the tests assert charged != true cost.
+              // (Mirrors clmm_math.move:100-109 exactly, minus the cast.)
+              fun true_delta_a_quotient(
+                  sqrt_price_0: u128,
+                  sqrt_price_1: u128,
+                  liquidity: u128,
+                  round_up: bool
+              ): u256 {
+                  let sqrt_price_diff = if (sqrt_price_0 > sqrt_price_1) {
+                      sqrt_price_0 - sqrt_price_1
+                  } else {
+                      sqrt_price_1 - sqrt_price_0
+                  };
+                  if (sqrt_price_diff == 0 || liquidity == 0) {
+                      return 0
+                  };
+                  let (numerator, overflowing) = math_u256::checked_shlw(
+                      full_math_u128::full_mul(liquidity, sqrt_price_diff)
+                  );
+                  assert!(!overflowing, 0);
+                  let denominator = full_math_u128::full_mul(sqrt_price_0, sqrt_price_1);
+                  math_u256::div_round(numerator, denominator, round_up)
+              }
+
+              // 1) True cost 2^64+1 is charged as 1.
+              #[test]
+              fun test_delta_a_truncates_2pow64_plus_1_to_1() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  assert!(s0 == 18446744073709551616u128, 0); // price at tick 0 is exactly 2^64
+                  // True cost of ATTACK_L in range [0,1] (round_up = true, as add_liquidity uses):
+                  let true_q = true_delta_a_quotient(s0, s1, ATTACK_L, true);
+                  assert!(true_q == 18446744073709551617u256, 1); // 2^64 + 1
+                  // ...but the production function truncates it to u64:
+                  let charged = clmm_math::get_delta_a(s0, s1, ATTACK_L, true);
+                  assert!(charged == 1, 2); // BUG: 2^64+1 base units of cost, charged 1
+                  assert!(charged == (true_q as u64), 3); // the truncation is exact
+              }
+
+              // 2) True cost exactly 2^64 is charged as 0.
+              #[test]
+              fun test_delta_a_truncates_2pow64_to_0() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let true_q = true_delta_a_quotient(s0, s1, ATTACK_L_MINUS_1, true);
+                  assert!(true_q == 18446744073709551616u256, 0); // exactly 2^64
+                  let charged = clmm_math::get_delta_a(s0, s1, ATTACK_L_MINUS_1, true);
+                  assert!(charged == 0, 1); // BUG: 2^64 base units of cost, charged 0
+              }
+
+              // 3) The actual charge path: get_amount_by_liquidity is what
+              // pool::update_data_for_delta_l calls (round_up = true for adds).
+              // Range [0,1], current tick 0, current price exactly 2^64
+              // (a freshly created pool at 1:1) — ATTACK_L costs (1, 0).
+              #[test]
+              fun test_get_amount_by_liquidity_charges_1_and_0() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let (amount_a, amount_b) = clmm_math::get_amount_by_liquidity(
+                      tick(0), tick(1), tick(0), s0, ATTACK_L, true
+                  );
+                  assert!(amount_a == 1, 0); // BUG: ~2^78 liquidity for 1 base unit of A...
+                  assert!(amount_b == 0, 1); // ...and 0 of B (price == lower tick, delta_b early-returns)
+              }
+
+              // 4) Control: an honest liquidity whose true cost fits in u64 is
+              // charged its full true cost — the truncation is specific to huge L,
+              // not a general rounding artifact.
+              #[test]
+              fun test_honest_liquidity_charges_full_cost() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let true_q = true_delta_a_quotient(s0, s1, HONEST_L, true);
+                  assert!(true_q == 49996251u256, 0); // < 2^64, fits in u64
+                  let charged = clmm_math::get_delta_a(s0, s1, HONEST_L, true);
+                  assert!(charged == 49996251, 1); // charged in full, no truncation
+                  let (amount_a, amount_b) = clmm_math::get_amount_by_liquidity(
+                      tick(0), tick(1), tick(0), s0, HONEST_L, true
+                  );
+                  assert!(amount_a == 49996251, 2);
+                  assert!(amount_b == 0, 3);
+              }
+          }
+          EOF
+          wc -l bluefin-poc/tests/unit/fliq01_poc_test.move
+
+      - name: Run the 4 F-LIQ-01 tests
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cd bluefin-poc
+          : > fliq01-poc-output.log
+          for t in test_delta_a_truncates_2pow64_plus_1_to_1 test_delta_a_truncates_2pow64_to_0 test_get_amount_by_liquidity_charges_1_and_0 test_honest_liquidity_charges_full_cost; do
+            echo "--- $t ---" | tee -a fliq01-poc-output.log
+            sui move test "$t" < /dev/null >> fliq01-poc-output.log 2>&1 || {
+              echo "!! Test $t FAILED — see log"
+              tail -40 fliq01-poc-output.log
+              exit 1
+            }
+          done
+          grep -E "Test result" fliq01-poc-output.log || true
+
+      - name: Upload PoC log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fliq01-poc-log
+          path: bluefin-poc/fliq01-poc-output.log
