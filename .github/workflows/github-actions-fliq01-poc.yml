@@ -1,0 +1,313 @@
+# GitHub Actions workflow — jalankan PoC F-LIQ-01 (Bluefin) TANPA PC.
+#
+# Buat repo PUBLIK baru di GitHub (bisa dari HP lewat github.com),
+# upload file ini ke `.github/workflows/fliq01-poc.yml`, dan Actions
+# langsung jalan otomatis. Gratis untuk repo publik.
+#
+# Yang dilakukan workflow ini (di runner GitHub, BUKAN di environment Muse):
+#   1. Install Sui CLI dari prebuilt release resmi Mysten Labs
+#      (suiup install script 404 di run #1 NAVI, jadi tidak dipakai lagi).
+#   2. Clone fireflyprotocol/bluefin-spot-contracts-public di commit yang
+#      diaudit: cd7e167.
+#   3. Tulis harness fliq01_poc_test.move ke tests/unit/.
+#   4. Jalankan `sui move test` untuk 7 test F-LIQ-01 dan upload log-nya.
+#
+# ⚠️ KOREKSI 2026-11-28 (run #1 GAGAL): premis awal harness ini SALAH.
+# Di Move, cast `as u64` TIDAK memotong diam-diam — Move Book: "Casts do
+# not truncate. Casting will abort if the result is too large for the
+# specified type". Run #1 membuktikannya: get_delta_a abort dengan
+# arithmetic error di clmm_math.move:109 (cast itu sendiri), padahal
+# perhitungan pra-cast-nya benar (2^64+1). Jadi F-LIQ-01 dan F-SWAP-01
+# DICABUT sebagai false positive (lihat correction note di ../AUDIT.md) —
+# JANGAN submit. Harness ini sekarang membuktikan perilaku yang BENAR:
+# panggilan-panggilan itu ABORT saat nilai sebenarnya melebihi u64::MAX,
+# dan mengembalikan nilai persis saat nilainya muat.
+#
+# Harapan: 7/7 PASS. Log lengkap ada di tab Actions > artifact "fliq01-poc-log".
+# Hanya test lokal (`sui move test`) — tidak sentuh mainnet/testnet,
+# tidak ada transaksi, tidak ada wallet.
+#
+# ⚠️ RE-POINTING — BACA SEBELUM RUN:
+# Workflow ini menunjuk ke MIRROR PUBLIK (fireflyprotocol/bluefin-spot-
+# contracts-public @ cd7e167), karena repo yang di-gate HackenProof
+# (hackenproof-public/bluefin-dex-contracts-v3) TIDAK publik. Begitu Bang
+# dapat akses gated repo lewat Discord HackenProof, ganti URL clone dan
+# commit di bawah ke repo gated + commit yang terverifikasi di sana, dan
+# verifikasi ulang bahwa harness ini konsisten dengan kode gated tersebut
+# SEBELUM menjalankan atau mengirim apa pun. Jangan submit temuan yang
+# hanya diverifikasi terhadap mirror.
+#
+# Catatan: JANGAN ubah expected value kalau ada test FAIL — baca log-nya,
+# catat nilai aktualnya, dan kabari Muse.
+
+name: F-LIQ-01 PoC (Bluefin CLMM)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  fliq01-poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install Sui CLI (prebuilt release binary)
+        run: |
+          # suiup install script 404'd in NAVI run #1 — use the official prebuilt
+          # testnet release binary directly (same 1.85.1 used in the NAVI PoC).
+          curl -sSfL -o /tmp/sui.tgz https://github.com/MystenLabs/sui/releases/download/testnet-v1.85.1/sui-testnet-v1.85.1-ubuntu-x86_64.tgz
+          mkdir -p "$HOME/.local/bin" /tmp/sui-extract
+          tar -xzf /tmp/sui.tgz -C /tmp/sui-extract
+          find /tmp/sui-extract -name sui -type f -exec cp {} "$HOME/.local/bin/" \;
+          chmod +x "$HOME/.local/bin/sui"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          sui --version
+
+      - name: Clone Bluefin public mirror at audited commit
+        run: |
+          # PUBLIC MIRROR — see the RE-POINTING note at the top of this file.
+          # Re-point to hackenproof-public/bluefin-dex-contracts-v3 once
+          # Discord access is granted, and re-verify the harness first.
+          git clone https://github.com/fireflyprotocol/bluefin-spot-contracts-public.git bluefin-poc
+          cd bluefin-poc
+          git checkout cd7e167c91f92a06e996640239d9afafb9dd6d0d
+          git rev-parse --short HEAD
+          # Delete Move.lock files so dependencies re-resolve fresh from the
+          # manifests. (NAVI lesson: a repo's Move.lock can pin a Sui
+          # framework revision that no longer exists upstream, and `sui move
+          # test` then fails fetching it before any test runs.) Only
+          # dependency pins change; the audited code is untouched.
+          find . -name Move.lock -delete
+
+      - name: Write PoC harness
+        run: |
+          cat > bluefin-poc/tests/unit/fliq01_poc_test.move << 'EOF'
+          // PoC for Bluefin F-LIQ-01 — CORRECTED 2026-11-28 after GitHub Actions run #1
+          // FAILED (https://github.com/niki-aiz/bluefin-fliq01-poc/actions/runs/46165164489).
+          //
+          // ⚠️ CORRECTION — the original premise of this harness (and of F-LIQ-01) was
+          // WRONG. The original harness assumed that in Move, `as u64` on a u256
+          // silently truncates to the low 64 bits, so `get_delta_a` would charge 1 for
+          // a true cost of 2^64+1. That is FALSE. The Move Book states: "Casts *do
+          // not* truncate. Casting will abort if the result is too large for the
+          // specified type" — `(e as T)` aborts if `e` is too large to represent as
+          // a `T`. Run #1 proved it empirically: the harness's own mirror of the
+          // pre-cast computation returned exactly 2^64+1, and the production
+          // `get_delta_a` then aborted with an arithmetic error rooted at
+          // clmm_math.move:109:10 — the `(quotient as u64)` cast itself.
+          //
+          // Consequence: there is NO input on which the truncation happens. A checked
+          // cast either returns the exact value (if it fits) or aborts (if it does
+          // not). `add_liquidity` with the "attack" liquidity aborts the whole
+          // transaction — no liquidity is minted for ~1 unit. F-LIQ-01's exploit path
+          // is blocked, so F-LIQ-01 (and F-SWAP-01, same checked cast in
+          // compute_swap_step:390) are RETRACTED as false positives — see the dated
+          // correction note in ../AUDIT.md. DO NOT submit them.
+          //
+          // What this harness now proves (the CORRECT behaviour, as a regression test):
+          //   1. The true (pre-cast) cost of ATTACK_L really is 2^64+1 — the audit's
+          //      arithmetic was right; only the cast semantics were wrong.
+          //   2. `get_delta_a` / `get_delta_b` / `get_amount_by_liquidity` ABORT
+          //      (VM arithmetic error from the checked cast) when the true value
+          //      exceeds u64::MAX — the attack cannot execute.
+          //   3. At the boundary (true cost exactly u64::MAX) the cast succeeds and
+          //      returns the exact value; honest liquidity is charged in full.
+          //
+          // STATUS: NOT EXECUTED with the corrected expectations. Written 2026-11-28
+          // from static analysis of fireflyprotocol/bluefin-spot-contracts-public
+          // commit cd7e167 (public mirror; the HackenProof-gated repo
+          // hackenproof-public/bluefin-dex-contracts-v3 is NOT public). Do NOT run in
+          // Muse's environment (cloned repo is execution-risk flagged there). Run on
+          // your own machine in a clean checkout of the repo at the audited commit,
+          // or via the GitHub Actions workflow (see poc/README.md):
+          //
+          //   cp fliq01_poc_test.move <repo>/tests/unit/fliq01_poc_test.move
+          //   cd <repo> && sui move test <each test below, one at a time>
+          //
+          // Expected (corrected): all 7 PASS — the four `#[expected_failure]` tests
+          // pass exactly when the production call aborts, and the three plain tests
+          // pass on exact values. If any `#[expected_failure]` test FAILS with
+          // "test was expected to fail but passed", the cast truncated instead of
+          // aborting and the finding would need re-examination — that outcome is not
+          // expected on Sui Move.
+          //
+          // Numbers below were verified with standalone from-scratch Python checks
+          // (/tmp/fliq01_fix_check.py, /tmp/fliq01_fix_check2.py — integers only, no
+          // repo code): ATTACK_L true cost 2^64+1; ATTACK_L_MINUS_1 true cost 2^64;
+          // BOUNDARY_L true cost exactly 2^64-1 = u64::MAX; get_delta_b pre-cast
+          // value for ATTACK_L 18447666387855959851 > u64::MAX; HONEST_L true cost
+          // 49,996,251.
+
+          #[test_only]
+          module bluefin_spot::fliq01_poc_test {
+              use bluefin_spot::clmm_math;
+              use bluefin_spot::tick_math;
+              use bluefin_spot::i32H;
+              use integer_library::i32::{Self};
+              use integer_library::full_math_u128;
+              use integer_library::math_u256;
+              use integer_mate::i32::I32;
+
+              // The "attack" liquidity: its true token-A cost in range [0,1] at price
+              // exactly 2^64 is 2^64+1. The original harness expected get_delta_a to
+              // truncate that to 1; in reality the checked cast ABORTS.
+              const ATTACK_L: u128 = 368962551359729182605271;
+              // Neighbouring L: true cost exactly 2^64 — also aborts at the cast.
+              const ATTACK_L_MINUS_1: u128 = 368962551359729182605270;
+              // Boundary L: true cost exactly 2^64-1 = u64::MAX — the largest value
+              // the cast accepts; get_delta_a returns it in full, no abort.
+              const BOUNDARY_L: u128 = 368962551359729182585263;
+              // Honest (control) liquidity: true cost 49,996,251 < 2^64, no abort.
+              const HONEST_L: u128 = 1000000000000;
+
+              fun tick(n: u32): I32 {
+                  i32H::lib_to_mate(i32::from(n))
+              }
+
+              // Recompute the TRUE (pre-cast) u256 quotient of get_delta_a, using
+              // the same library calls as the production function but WITHOUT the
+              // final `as u64` cast. (Mirrors clmm_math.move:100-109 exactly, minus
+              // the cast.)
+              fun true_delta_a_quotient(
+                  sqrt_price_0: u128,
+                  sqrt_price_1: u128,
+                  liquidity: u128,
+                  round_up: bool
+              ): u256 {
+                  let sqrt_price_diff = if (sqrt_price_0 > sqrt_price_1) {
+                      sqrt_price_0 - sqrt_price_1
+                  } else {
+                      sqrt_price_1 - sqrt_price_0
+                  };
+                  if (sqrt_price_diff == 0 || liquidity == 0) {
+                      return 0
+                  };
+                  let (numerator, overflowing) = math_u256::checked_shlw(
+                      full_math_u128::full_mul(liquidity, sqrt_price_diff)
+                  );
+                  assert!(!overflowing, 0);
+                  let denominator = full_math_u128::full_mul(sqrt_price_0, sqrt_price_1);
+                  math_u256::div_round(numerator, denominator, round_up)
+              }
+
+              // 1) Setup check (PASSES): the true pre-cast cost of ATTACK_L really is
+              // 2^64+1. The audit's arithmetic was correct; only the cast semantics
+              // were wrong. (Run #1 already proved this assert passes on real code.)
+              #[test]
+              fun test_true_cost_of_attack_L_is_2pow64_plus_1() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  assert!(s0 == 18446744073709551616u128, 0); // price at tick 0 is exactly 2^64
+                  let true_q = true_delta_a_quotient(s0, s1, ATTACK_L, true);
+                  assert!(true_q == 18446744073709551617u256, 1); // 2^64 + 1
+              }
+
+              // 2) get_delta_a ABORTS for ATTACK_L: the checked `(quotient as u64)`
+              // cast (clmm_math.move:109) aborts with a VM arithmetic error when the
+              // quotient exceeds u64::MAX. No truncation, no 1-unit mint.
+              #[test]
+              #[expected_failure]
+              fun test_delta_a_aborts_when_true_cost_exceeds_u64_max() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let _ = clmm_math::get_delta_a(s0, s1, ATTACK_L, true);
+              }
+
+              // 3) get_delta_a ABORTS for ATTACK_L_MINUS_1 (true cost exactly 2^64 —
+              // still out of range for u64, so the cast aborts; it is NOT charged 0).
+              #[test]
+              #[expected_failure]
+              fun test_delta_a_aborts_when_true_cost_is_exactly_2pow64() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let _ = clmm_math::get_delta_a(s0, s1, ATTACK_L_MINUS_1, true);
+              }
+
+              // 4) The actual charge path ABORTS for ATTACK_L: get_amount_by_liquidity
+              // is what pool::update_data_for_delta_l calls (round_up = true for
+              // adds), and it reaches get_delta_a with the same values — so an
+              // add_liquidity call with this L aborts the whole transaction.
+              #[test]
+              #[expected_failure]
+              fun test_get_amount_by_liquidity_aborts_for_attack_L() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let _ = clmm_math::get_amount_by_liquidity(
+                      tick(0), tick(1), tick(0), s0, ATTACK_L, true
+                  );
+              }
+
+              // 5) get_delta_b ABORTS for ATTACK_L: its casts
+              // (clmm_math.move:137,139) are checked the same way. The pre-cast value
+              // here is 18447666387855959851 > u64::MAX, so the cast aborts — the
+              // below-range variant of the attack is blocked too.
+              #[test]
+              #[expected_failure]
+              fun test_delta_b_aborts_when_value_exceeds_u64_max() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let _ = clmm_math::get_delta_b(s0, s1, ATTACK_L, true);
+              }
+
+              // 6) Boundary (PASSES): true cost exactly u64::MAX is returned in full
+              // — the cast succeeds when the value fits, and returns the exact value
+              // (no truncation at the boundary either).
+              #[test]
+              fun test_delta_a_returns_u64_max_at_boundary() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let true_q = true_delta_a_quotient(s0, s1, BOUNDARY_L, true);
+                  assert!(true_q == 18446744073709551615u256, 0); // exactly 2^64 - 1
+                  let charged = clmm_math::get_delta_a(s0, s1, BOUNDARY_L, true);
+                  assert!(charged == 18446744073709551615, 1); // returned in full
+              }
+
+              // 7) Control (PASSES, unchanged): an honest liquidity whose true cost
+              // fits in u64 is charged its full true cost.
+              #[test]
+              fun test_honest_liquidity_charges_full_cost() {
+                  let s0 = tick_math::get_sqrt_price_at_tick(tick(0));
+                  let s1 = tick_math::get_sqrt_price_at_tick(tick(1));
+                  let true_q = true_delta_a_quotient(s0, s1, HONEST_L, true);
+                  assert!(true_q == 49996251u256, 0); // < 2^64, fits in u64
+                  let charged = clmm_math::get_delta_a(s0, s1, HONEST_L, true);
+                  assert!(charged == 49996251, 1); // charged in full, no truncation
+                  let (amount_a, amount_b) = clmm_math::get_amount_by_liquidity(
+                      tick(0), tick(1), tick(0), s0, HONEST_L, true
+                  );
+                  assert!(amount_a == 49996251, 2);
+                  assert!(amount_b == 0, 3);
+              }
+          }
+          EOF
+          wc -l bluefin-poc/tests/unit/fliq01_poc_test.move
+
+      - name: Run the 7 F-LIQ-01 tests (all of them, even if one fails)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cd bluefin-poc
+          : > fliq01-poc-output.log
+          # Run #1 lesson (2026-11-28): the old loop did `exit 1` at the
+          # first failure, so tests 2-4 never ran. Run EVERY test and record
+          # each result; fail the step at the end iff any test failed.
+          failures=0
+          for t in test_true_cost_of_attack_L_is_2pow64_plus_1 test_delta_a_aborts_when_true_cost_exceeds_u64_max test_delta_a_aborts_when_true_cost_is_exactly_2pow64 test_get_amount_by_liquidity_aborts_for_attack_L test_delta_b_aborts_when_value_exceeds_u64_max test_delta_a_returns_u64_max_at_boundary test_honest_liquidity_charges_full_cost; do
+            echo "--- $t ---" | tee -a fliq01-poc-output.log
+            if sui move test "$t" < /dev/null >> fliq01-poc-output.log 2>&1; then
+              echo "PASS: $t" | tee -a fliq01-poc-output.log
+            else
+              echo "FAIL: $t" | tee -a fliq01-poc-output.log
+              failures=$((failures+1))
+            fi
+          done
+          echo "=== SUMMARY: $failures failure(s) out of 7 tests ===" | tee -a fliq01-poc-output.log
+          grep -E "Test result" fliq01-poc-output.log || true
+          exit "$failures"
+
+
+      - name: Upload PoC log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fliq01-poc-log
+          path: bluefin-poc/fliq01-poc-output.log
